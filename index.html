@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>CycloNav Pro — True Background & Lock Ready</title>
+  <title>CycloNav Pro — 3D Perspective Background</title>
   <link href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css" rel="stylesheet" />
   <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
   <style>
@@ -34,7 +34,7 @@
   </style>
 </head>
 <body>
-  <h2>CycloNav Pro — True Background</h2>
+  <h2>CycloNav Pro — 3D Perspective Mode</h2>
 
   <div class="card">
     <div style="font-size:0.85rem; color:#94a3b8;">Pilih Tampilan Layar ST7789:</div>
@@ -60,7 +60,7 @@
   </div>
 
   <div class="card" style="text-align:center;">
-    <div style="font-size:0.75rem; color:#94a3b8;">Pratinjau Panel 2 (Otomatis 3D saat Layar Aktif, 2D saat Minimize):</div>
+    <div style="font-size:0.75rem; color:#94a3b8;">Pratinjau Panel 2 (WebGL 3D &amp; Proyeksi Miring Background):</div>
     <canvas id="outCanvas" width="240" height="240"></canvas>
     <div style="width:240px; height:240px; position:fixed; left:-9999px; top:0; pointer-events:none;">
       <div id="map" style="width:240px; height:240px;"></div>
@@ -93,6 +93,13 @@
 
   const outCanvas = document.getElementById("outCanvas");
   const outCtx = outCanvas.getContext("2d");
+
+  // Kanvas perantara 360x360 untuk merender ubin peta datar sebelum diproyeksikan miring 3D
+  const flatCanvas = document.createElement("canvas");
+  flatCanvas.width = 360;
+  flatCanvas.height = 360;
+  const flatCtx = flatCanvas.getContext("2d");
+
   const log = (m) => document.getElementById("log").textContent = "Status: " + m;
   const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
@@ -134,7 +141,7 @@
     }
   };
 
-  // Generate WAV 5 Detik di Memori agar Chrome Android Wajib Memunculkan Media Notification
+  // Generate WAV 5 Detik di Memori agar Chrome Android Memunculkan Media Notification
   function create5SecSilentWavUrl() {
     const sampleRate = 8000;
     const numSamples = sampleRate * 5;
@@ -155,7 +162,6 @@
     view.setUint16(34, 8, true);
     writeStr(36, "data");
     view.setUint32(40, numSamples, true);
-    // Isi PCM 8-bit dengan nilai mendekati tengah (128 +- 1) agar tidak dianggap nol mutlak oleh Android
     for (let i = 0; i < numSamples; i++) {
       view.setUint8(44 + i, i % 2 === 0 ? 129 : 127);
     }
@@ -167,7 +173,7 @@
       if (!bgAudioEl) {
         bgAudioEl = new Audio(create5SecSilentWavUrl());
         bgAudioEl.loop = true;
-        bgAudioEl.volume = 0.08; // Volume cukup agar tidak di-suppress OS, tapi nyaris tak terdengar
+        bgAudioEl.volume = 0.08;
       }
       bgAudioEl.play().then(() => {
         if ("mediaSession" in navigator) {
@@ -406,7 +412,7 @@
     drawCanvasOverlay(lon, lat, speedKmh, bearing);
   }
 
-  // Fallback 2D Raster Tile Renderer saat Chrome diminimize / layar mati (document.hidden === true)
+  // Utilitas Koordinat Tile Peta (ArcGIS World Street Map - Gratis & CORS Aman)
   function latLonToWorldPx(lat, lon, zoom) {
     const scale = 256 * Math.pow(2, zoom);
     const x = (lon + 180) / 360 * scale;
@@ -420,27 +426,22 @@
     if (tileCache.has(key)) return tileCache.get(key);
     const img = new Image();
     img.crossOrigin = "anonymous";
-    // Ganti dari CartoDB ke ArcGIS World Street Map (Gratis tanpa API Key & CORS aman untuk Canvas)
     img.src = `https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/${z}/${y}/${x}`;
     tileCache.set(key, img);
     return img;
   }
 
-  // Kanvas perantara untuk merender ubin 2D sebelum diproyeksikan miring ala 3D
-  const flatCanvas = document.createElement("canvas");
-  flatCanvas.width = 360;
-  flatCanvas.height = 360;
-  const flatCtx = flatCanvas.getContext("2d");
-
+  // Proyeksi Miring 3D Pseudo-Perspective saat Chrome diminimize / layar mati
   function drawBackground2DMap(lon, lat, headingDeg) {
     const zoom = 17;
     const center = latLonToWorldPx(lat, lon, zoom);
 
-    // 1. Gambar peta datar + rute pada kanvas perantara 360x360
+    // 1. Render peta + rute pada kanvas perantara 360x360
     flatCtx.save();
     flatCtx.fillStyle = "#f1f5f9";
     flatCtx.fillRect(0, 0, 360, 360);
-    flatCtx.translate(180, 220);
+    // Posisikan titik sepeda di (180, 235) agar pandangan ke depan lebih panjang
+    flatCtx.translate(180, 235);
     flatCtx.rotate(-headingDeg * Math.PI / 180);
 
     const cx = Math.floor(center.x / 256);
@@ -474,22 +475,22 @@
     }
     flatCtx.restore();
 
-    // 2. Proyeksikan menjadi perspektif 3D miring ke outCanvas (240x240)
+    // 2. Proyeksikan trapesium miring ke outCanvas (240x240)
     outCtx.fillStyle = "#e2e8f0";
     outCtx.fillRect(0, 0, 240, 240);
 
-    const startY = 48; // Mulai di bawah banner hijau
-    const endY = 212;
+    const startY = 48; // Tepat di bawah banner hijau atas
+    const endY = 212;  // Tepat di atas bar putih bawah
     const totalH = endY - startY;
 
     for (let y = 0; y < totalH; y++) {
       const progress = y / totalH; // 0 di cakrawala (atas), 1 di depan sepeda (bawah)
-      // Skala melebar dari 0.58 di atas menjadi 1.15 di bawah (efek pitch ~55 derajat)
-      const scale = 0.58 + (progress * 0.57);
+      // Skala melebar dari 0.56 di cakrawala menjadi 1.16 di bagian depan (efek pitch ~58 derajat)
+      const scale = 0.56 + (progress * 0.60);
       const srcW = 240 / scale;
       const srcX = 180 - (srcW / 2);
-      // Sampling non-linear agar jalan di depan terlihat lebih panjang
-      const srcY = 60 + Math.pow(progress, 0.85) * 230;
+      // Sampling non-linear agar jalan di kejauhan tampak terkompresi secara perspektif
+      const srcY = 55 + Math.pow(progress, 0.85) * 245;
 
       outCtx.drawImage(
         flatCanvas,
@@ -497,10 +498,16 @@
         0, startY + y, 240, 1.5
       );
     }
+
+    // Efek kabut cakrawala tipis di perbatasan banner hijau agar transisi 3D halus
+    const horizonGrad = outCtx.createLinearGradient(0, startY, 0, startY + 22);
+    horizonGrad.addColorStop(0, "rgba(226, 232, 240, 0.85)");
+    horizonGrad.addColorStop(1, "rgba(226, 232, 240, 0)");
+    outCtx.fillStyle = horizonGrad;
+    outCtx.fillRect(0, startY, 240, 22);
   }
 
   function drawCanvasOverlay(lon, lat, speedKmh, headingDeg) {
-    // Jika layar HP aktif: pakai WebGL 3D MapLibre. Jika diminimize/mati: otomatis pakai 2D Canvas CPU!
     if (!document.hidden) {
       if (map._render) { try { map._render(); } catch (e) {} }
       outCtx.drawImage(map.getCanvas(), 0, 0, 240, 240);
@@ -508,7 +515,7 @@
       drawBackground2DMap(lon, lat, headingDeg);
     }
 
-    // Panah biru Google Maps
+    // Panah biru posisi sepeda ala Google Maps
     outCtx.save();
     outCtx.translate(120, 148);
     outCtx.fillStyle = "#ffffff";
@@ -605,7 +612,7 @@
 
       await sleep(10);
       await bleChar.writeValueWithoutResponse(enc.encode("JPG_END"));
-      log(`Peta terkirim (${buf.length} byte) ${document.hidden ? "[BG-2D]" : "[FG-3D]"}`);
+      log(`Peta terkirim (${buf.length} byte) ${document.hidden ? "[BG-3D-Proj]" : "[FG-WebGL]"}`);
     } catch (e) {
       log("Gagal kirim peta: " + e.message);
     } finally {
