@@ -1,0 +1,397 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CycloMap 3D (Google Maps Style)</title>
+  <link href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css" rel="stylesheet" />
+  <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+  <style>
+    * { box-sizing: border-box; font-family: 'Roboto', system-ui, sans-serif; }
+    body { margin: 0; padding: 14px; background: #0f172a; color: #f8fafc; }
+    h2 { margin: 0 0 10px; font-size: 1.15rem; color: #34d399; }
+    .card { background: #1e293b; border-radius: 12px; padding: 12px; margin-bottom: 10px; }
+    button, input[type="file"] {
+      width: 100%; padding: 11px; border-radius: 8px; border: none;
+      font-size: 0.92rem; font-weight: 600; margin-top: 8px;
+    }
+    button { background: #0f9d58; color: white; cursor: pointer; }
+    button:disabled { background: #475569; cursor: not-allowed; }
+    button.ble { background: #2563eb; }
+    button.sim { background: #d97706; }
+    button.stop { background: #dc2626; }
+    input[type="file"] { background: #334155; color: #f8fafc; }
+    .preview-wrap { position: relative; width: 240px; height: 240px; margin: 8px auto 0; border: 2px solid #334155; border-radius: 8px; overflow: hidden; }
+    #map { width: 240px; height: 240px; }
+    #outCanvas { display: block; margin: 10px auto 0; border: 2px solid #10b981; border-radius: 8px; }
+    #log { font-size: 0.8rem; color: #94a3b8; margin-top: 8px; }
+  </style>
+</head>
+<body>
+  <h2>CycloMap 3D — Ala Google Maps</h2>
+
+  <div class="card">
+    <label for="gpxFile">1. Pilih File GPX Komoot:</label>
+    <input type="file" id="gpxFile" accept=".gpx,application/gpx+xml,text/xml" />
+  </div>
+
+  <div class="card">
+    <button id="btnConnect" class="ble">2. Hubungkan ke CycloMap_BLE</button>
+    <button id="btnGps" disabled>3. Mulai Navigasi (Layar HP Bisa Dikunci)</button>
+    <button id="btnSim" class="sim" disabled>Simulasi 3D (Tes di Meja)</button>
+    <div id="log">Status: Muat GPX lalu hubungkan BLE.</div>
+  </div>
+
+  <div class="card" style="text-align:center;">
+    <div style="font-size:0.75rem; color:#94a3b8; margin-bottom:4px;">Hasil Akhir yang Dikirim ke Layar ST7789:</div>
+    <canvas id="outCanvas" width="240" height="240"></canvas>
+    <div class="preview-wrap" style="opacity:0.01; height:1px; pointer-events:none;">
+      <div id="map"></div>
+    </div>
+  </div>
+
+<script>
+  const SERVICE_UUID = "6E400001-B5A3-F393-E0A9-E50E24DCCA9E".toLowerCase();
+  const CHAR_RX_UUID = "6E400002-B5A3-F393-E0A9-E50E24DCCA9E".toLowerCase();
+
+  let bleChar = null;
+  let routePts = [];
+  let turnSteps = []; // { lat, lon, instruction, modifier, street }
+  let watchId = null;
+  let simTimer = null;
+  let simIdx = 0;
+  let lastHeading = 0;
+  let isSending = false;
+  let lastSentAt = 0;
+  let audioCtx = null;
+
+  const outCanvas = document.getElementById("outCanvas");
+  const outCtx = outCanvas.getContext("2d");
+  const log = (m) => document.getElementById("log").textContent = "Status: " + m;
+
+  // Inisialisasi MapLibre 3D dengan Gaya Warna Google Maps (OpenFreeMap Liberty + Kustomisasi Warna)
+  const map = new maplibregl.Map({
+    container: "map",
+    style: "https://tiles.openfreemap.org/styles/liberty",
+    center: [106.8272, -6.1754],
+    zoom: 17.5,
+    pitch: 58, // Sudut miring 3D persis mode navigasi Google Maps
+    bearing: 0,
+    interactive: false,
+    preserveDrawingBuffer: true, // Wajib agar canvas WebGL bisa dibaca saat layar dikunci
+    attributionControl: false
+  });
+
+  map.on("load", () => {
+    // Tambahkan layer rute biru tebal dengan outline biru tua ala Google Maps
+    map.addSource("route", {
+      type: "geojson",
+      data: { type: "Feature", geometry: { type: "LineString", coordinates: [] } }
+    });
+
+    map.addLayer({
+      id: "route-outline",
+      type: "line",
+      source: "route",
+      layout: { "line-join": "round", "line-cap": "round" },
+      paint: { "line-color": "#174ea6", "line-width": 11 }
+    });
+
+    map.addLayer({
+      id: "route-fill",
+      type: "line",
+      source: "route",
+      layout: { "line-join": "round", "line-cap": "round" },
+      paint: { "line-color": "#4285f4", "line-width": 7 }
+    });
+  });
+
+  function keepAliveBackground() {
+    try {
+      if (!audioCtx) {
+        audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        const osc = audioCtx.createOscillator();
+        const gain = audioCtx.createGain();
+        gain.gain.value = 0.0001;
+        osc.connect(gain); gain.connect(audioCtx.destination);
+        osc.start();
+      }
+      if ("wakeLock" in navigator) navigator.wakeLock.request("screen").catch(() => {});
+    } catch (e) {}
+  }
+
+  // Ambil nama jalan & instruksi belokan nyata dari OSRM berdasarkan titik GPX
+  async function fetchTurnInstructions(pts) {
+    turnSteps = [];
+    // Ambil sampel maksimal 25 titik dari GPX untuk dicocokkan ke jaringan jalan OSRM
+    const step = Math.max(1, Math.floor(pts.length / 25));
+    const sampled = [];
+    for (let i = 0; i < pts.length; i += step) sampled.push(pts[i]);
+    if (sampled.at(-1) !== pts.at(-1)) sampled.push(pts.at(-1));
+
+    const coordsStr = sampled.map(p => `${p.lon},${p.lat}`).join(";");
+    try {
+      const url = `https://router.project-osrm.org/route/v1/driving/${coordsStr}?steps=true&overview=false`;
+      const res = await fetch(url);
+      const data = await res.json();
+      if (data.routes && data.routes[0]) {
+        for (const leg of data.routes[0].legs) {
+          for (const st of leg.steps) {
+            if (st.maneuver && st.maneuver.type !== "depart") {
+              turnSteps.push({
+                lat: st.maneuver.location[1],
+                lon: st.maneuver.location[0],
+                modifier: st.maneuver.modifier || "straight",
+                street: st.name || "Ikuti jalur utama"
+              });
+            }
+          }
+        }
+      }
+    } catch (e) {}
+  }
+
+  // 1. Muat GPX Komoot
+  document.getElementById("gpxFile").addEventListener("change", async (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+    const xml = new DOMParser().parseFromString(await file.text(), "text/xml");
+    routePts = Array.from(xml.querySelectorAll("trkpt, rtept")).map(p => ({
+      lat: parseFloat(p.getAttribute("lat")),
+      lon: parseFloat(p.getAttribute("lon"))
+    })).filter(p => !isNaN(p.lat));
+
+    if (routePts.length > 1) {
+      const geoCoords = routePts.map(p => [p.lon, p.lat]);
+      if (map.getSource("route")) {
+        map.getSource("route").setData({
+          type: "Feature",
+          geometry: { type: "LineString", coordinates: geoCoords }
+        });
+      }
+      log(`GPX dimuat (${routePts.length} titik). Mengambil nama jalan...`);
+      await fetchTurnInstructions(routePts);
+      document.getElementById("btnSim").disabled = false;
+      log(`Siap! (${turnSteps.length} belokan jalan terdeteksi).`);
+      updateNavigationFrame(routePts[0].lat, routePts[0].lon, 0, calcBearing(routePts[0], routePts[1]), false);
+    }
+  });
+
+  // 2. Hubungkan BLE
+  document.getElementById("btnConnect").addEventListener("click", async () => {
+    try {
+      log("Mencari CycloMap_BLE...");
+      const dev = await navigator.bluetooth.requestDevice({
+        filters: [{ name: "CycloMap_BLE" }],
+        optionalServices: [SERVICE_UUID]
+      });
+      const srv = await dev.gatt.connect();
+      const svc = await srv.getPrimaryService(SERVICE_UUID);
+      bleChar = await svc.getCharacteristic(CHAR_RX_UUID);
+      document.getElementById("btnGps").disabled = false;
+      log("Terhubung ke CycloMap_BLE!");
+    } catch (e) {
+      log("Gagal BLE: " + e.message);
+    }
+  });
+
+  // 3. GPS Real-Time
+  document.getElementById("btnGps").addEventListener("click", () => {
+    if (watchId !== null) {
+      navigator.geolocation.clearWatch(watchId);
+      watchId = null;
+      document.getElementById("btnGps").textContent = "3. Mulai Navigasi (Layar HP Bisa Dikunci)";
+      document.getElementById("btnGps").classList.remove("stop");
+      return;
+    }
+    if (simTimer) stopSim();
+    keepAliveBackground();
+    document.getElementById("btnGps").textContent = "Hentikan Navigasi";
+    document.getElementById("btnGps").classList.add("stop");
+
+    watchId = navigator.geolocation.watchPosition(
+      (pos) => {
+        const { latitude, longitude, speed, heading } = pos.coords;
+        const kmh = speed ? Math.round(speed * 3.6) : 0;
+        if (heading !== null && !isNaN(heading) && kmh > 2) lastHeading = heading;
+        updateNavigationFrame(latitude, longitude, kmh, lastHeading, true);
+      },
+      (err) => log("GPS Error: " + err.message),
+      { enableHighAccuracy: true, maximumAge: 500, timeout: 10000 }
+    );
+  });
+
+  // 4. Simulasi 3D
+  document.getElementById("btnSim").addEventListener("click", () => {
+    if (simTimer) { stopSim(); return; }
+    if (watchId !== null) { navigator.geolocation.clearWatch(watchId); watchId = null; }
+    simIdx = 0;
+    document.getElementById("btnSim").textContent = "Hentikan Simulasi";
+    document.getElementById("btnSim").classList.add("stop");
+
+    simTimer = setInterval(() => {
+      if (simIdx >= routePts.length - 1) simIdx = 0;
+      const p1 = routePts[simIdx], p2 = routePts[simIdx + 1];
+      updateNavigationFrame(p1.lat, p1.lon, 25, calcBearing(p1, p2), true);
+      simIdx++;
+    }, 1500);
+  });
+
+  function stopSim() {
+    clearInterval(simTimer);
+    simTimer = null;
+    document.getElementById("btnSim").textContent = "Simulasi 3D (Tes di Meja)";
+    document.getElementById("btnSim").classList.remove("stop");
+  }
+
+  function updateNavigationFrame(lat, lon, speedKmh, bearing, sendBle) {
+    // Geser kamera MapLibre 3D mengikuti posisi sepeda & arah hadap
+    map.jumpTo({
+      center: [lon, lat],
+      bearing: bearing,
+      pitch: 58,
+      zoom: 17.5,
+      padding: { top: 60, bottom: 20, left: 0, right: 0 }
+    });
+
+    map.once("render", () => {
+      // Salin hasil render WebGL 3D ke kanvas output 240x240
+      const glCanvas = map.getCanvas();
+      outCtx.drawImage(glCanvas, 0, 0, 240, 240);
+
+      // Gambar Ikon Panah Navigasi Google Maps (Lingkaran Putih + Panah Biru #4285F4)
+      outCtx.save();
+      outCtx.translate(120, 148);
+      outCtx.shadowColor = "rgba(0,0,0,0.35)";
+      outCtx.shadowBlur = 6;
+      outCtx.fillStyle = "#ffffff";
+      outCtx.beginPath();
+      outCtx.arc(0, 0, 13, 0, Math.PI * 2);
+      outCtx.fill();
+      outCtx.shadowBlur = 0;
+
+      outCtx.fillStyle = "#4285f4";
+      outCtx.beginPath();
+      outCtx.moveTo(0, -9);
+      outCtx.lineTo(7, 7);
+      outCtx.lineTo(0, 3.5);
+      outCtx.lineTo(-7, 7);
+      outCtx.closePath();
+      outCtx.fill();
+      outCtx.restore();
+
+      // Hitung sisa jarak & belokan berikutnya
+      let nearestIdx = 0, minD = Infinity;
+      for (let i = 0; i < routePts.length; i++) {
+        const d = haversine(lat, lon, routePts[i].lat, routePts[i].lon);
+        if (d < minD) { minD = d; nearestIdx = i; }
+      }
+
+      let remMeters = 0;
+      for (let i = nearestIdx; i < routePts.length - 1; i++) {
+        remMeters += haversine(routePts[i].lat, routePts[i].lon, routePts[i+1].lat, routePts[i+1].lon);
+      }
+
+      // Cari belokan terdekat di depan
+      let nextTurn = null, dTurn = Infinity;
+      for (const st of turnSteps) {
+        const d = haversine(lat, lon, st.lat, st.lon);
+        if (d > 12 && d < dTurn) { dTurn = d; nextTurn = st; }
+      }
+
+      const distLabel = nextTurn
+        ? (dTurn >= 1000 ? (dTurn / 1000).toFixed(1) + " km" : Math.round(dTurn) + " m")
+        : (remMeters >= 1000 ? (remMeters / 1000).toFixed(1) + " km" : Math.round(remMeters) + " m");
+      const streetLabel = nextTurn ? nextTurn.street : "Menuju Titik Finis";
+      const mod = nextTurn ? nextTurn.modifier : "straight";
+
+      // Banner Hijau Tua Khas Google Maps (#0B5738 / #0F9D58)
+      outCtx.fillStyle = "#0b5738";
+      outCtx.fillRect(0, 0, 240, 54);
+      drawGmapsArrow(outCtx, 26, 27, mod);
+
+      outCtx.fillStyle = "#ffffff";
+      outCtx.font = "bold 20px sans-serif";
+      outCtx.fillText(distLabel, 54, 24);
+
+      outCtx.fillStyle = "#d1fae5";
+      outCtx.font = "12px sans-serif";
+      outCtx.fillText(streetLabel.substring(0, 26), 54, 43);
+
+      // Bar Putih Bawah Khas Google Maps (Menit • Jarak • Estimasi Jam Tiba)
+      outCtx.fillStyle = "#ffffff";
+      outCtx.fillRect(0, 208, 240, 32);
+      const remKm = (remMeters / 1000).toFixed(1);
+      const estMin = Math.max(1, Math.round((remMeters / 1000) / Math.max(15, speedKmh) * 60));
+      const etaDate = new Date(Date.now() + estMin * 60000);
+      const etaStr = `${String(etaDate.getHours()).padStart(2, "0")}.${String(etaDate.getMinutes()).padStart(2, "0")}`;
+
+      outCtx.fillStyle = "#0f9d58";
+      outCtx.font = "bold 13px sans-serif";
+      outCtx.fillText(`${estMin} mnt`, 10, 229);
+
+      outCtx.fillStyle = "#374151";
+      outCtx.font = "13px sans-serif";
+      outCtx.fillText(`• ${remKm} km • ${etaStr}`, 64, 229);
+
+      // Kirim JPEG ke ESP32-C3 via BLE
+      const now = Date.now();
+      if (sendBle && bleChar && !isSending && (now - lastSentAt >= 1300)) {
+        lastSentAt = now;
+        sendCanvasJpgToBle();
+      }
+    });
+  }
+
+  function drawGmapsArrow(c, cx, cy, mod) {
+    c.save();
+    c.translate(cx, cy);
+    c.strokeStyle = "#ffffff";
+    c.fillStyle = "#ffffff";
+    c.lineWidth = 4;
+    c.lineCap = "round";
+    c.beginPath();
+    if (mod.includes("left")) {
+      c.moveTo(6, 12); c.lineTo(6, -2); c.lineTo(-8, -2); c.stroke();
+      c.beginPath(); c.moveTo(-13, -2); c.lineTo(-5, -8); c.lineTo(-5, 4); c.fill();
+    } else if (mod.includes("right")) {
+      c.moveTo(-6, 12); c.lineTo(-6, -2); c.lineTo(8, -2); c.stroke();
+      c.beginPath(); c.moveTo(13, -2); c.lineTo(5, -8); c.lineTo(5, 4); c.fill();
+    } else {
+      c.moveTo(0, 12); c.lineTo(0, -8); c.stroke();
+      c.beginPath(); c.moveTo(0, -13); c.lineTo(-6, -5); c.lineTo(6, -5); c.fill();
+    }
+    c.restore();
+  }
+
+  async function sendCanvasJpgToBle() {
+    isSending = true;
+    try {
+      const blob = await new Promise(res => outCanvas.toBlob(res, "image/jpeg", 0.42));
+      const buf = new Uint8Array(await blob.arrayBuffer());
+      const enc = new TextEncoder();
+      await bleChar.writeValueWithoutResponse(enc.encode("JPG_START"));
+      for (let i = 0; i < buf.length; i += 480) {
+        await bleChar.writeValueWithoutResponse(buf.slice(i, i + 480));
+      }
+      await bleChar.writeValueWithoutResponse(enc.encode("JPG_END"));
+    } catch (e) {} finally { isSending = false; }
+  }
+
+  function haversine(lat1, lon1, lat2, lon2) {
+    const R = 6371000, toRad = d => d * Math.PI / 180;
+    const dLat = toRad(lat2 - lat1), dLon = toRad(lon2 - lon1);
+    const a = Math.sin(dLat/2)**2 + Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon/2)**2;
+    return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  }
+
+  function calcBearing(p1, p2) {
+    const toRad = d => d * Math.PI / 180;
+    const y = Math.sin(toRad(p2.lon - p1.lon)) * Math.cos(toRad(p2.lat));
+    const x = Math.cos(toRad(p1.lat)) * Math.sin(toRad(p2.lat)) -
+              Math.sin(toRad(p1.lat)) * Math.cos(toRad(p2.lat)) * Math.cos(toRad(p2.lon - p1.lon));
+    return (Math.atan2(y, x) * 180 / Math.PI + 360) % 360;
+  }
+</script>
+</body>
+</html>
