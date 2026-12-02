@@ -426,15 +426,22 @@
     return img;
   }
 
+  // Kanvas perantara untuk merender ubin 2D sebelum diproyeksikan miring ala 3D
+  const flatCanvas = document.createElement("canvas");
+  flatCanvas.width = 360;
+  flatCanvas.height = 360;
+  const flatCtx = flatCanvas.getContext("2d");
+
   function drawBackground2DMap(lon, lat, headingDeg) {
     const zoom = 17;
     const center = latLonToWorldPx(lat, lon, zoom);
 
-    outCtx.save();
-    outCtx.fillStyle = "#e5e7eb";
-    outCtx.fillRect(0, 0, 240, 240);
-    outCtx.translate(120, 148);
-    outCtx.rotate(-headingDeg * Math.PI / 180);
+    // 1. Gambar peta datar + rute pada kanvas perantara 360x360
+    flatCtx.save();
+    flatCtx.fillStyle = "#f1f5f9";
+    flatCtx.fillRect(0, 0, 360, 360);
+    flatCtx.translate(180, 220);
+    flatCtx.rotate(-headingDeg * Math.PI / 180);
 
     const cx = Math.floor(center.x / 256);
     const cy = Math.floor(center.y / 256);
@@ -443,28 +450,53 @@
         const tx = cx + dx, ty = cy + dy;
         const img = getTileImg(zoom, tx, ty);
         if (img.complete && img.naturalWidth > 0) {
-          outCtx.drawImage(img, tx * 256 - center.x, ty * 256 - center.y, 256, 256);
+          flatCtx.drawImage(img, tx * 256 - center.x, ty * 256 - center.y, 256, 256);
         }
       }
     }
 
+    // Gambar garis rute biru ber-outline ala Google Maps
     if (routePts.length > 1) {
-      outCtx.lineCap = "round";
-      outCtx.lineJoin = "round";
-      outCtx.strokeStyle = "#174ea6";
-      outCtx.lineWidth = 9;
-      outCtx.beginPath();
+      flatCtx.lineCap = "round";
+      flatCtx.lineJoin = "round";
+      flatCtx.strokeStyle = "#174ea6";
+      flatCtx.lineWidth = 11;
+      flatCtx.beginPath();
       for (let i = 0; i < routePts.length; i++) {
         const wp = latLonToWorldPx(routePts[i].lat, routePts[i].lon, zoom);
         const rx = wp.x - center.x, ry = wp.y - center.y;
-        if (i === 0) outCtx.moveTo(rx, ry); else outCtx.lineTo(rx, ry);
+        if (i === 0) flatCtx.moveTo(rx, ry); else flatCtx.lineTo(rx, ry);
       }
-      outCtx.stroke();
-      outCtx.strokeStyle = "#4285f4";
-      outCtx.lineWidth = 5;
-      outCtx.stroke();
+      flatCtx.stroke();
+      flatCtx.strokeStyle = "#4285f4";
+      flatCtx.lineWidth = 7;
+      flatCtx.stroke();
     }
-    outCtx.restore();
+    flatCtx.restore();
+
+    // 2. Proyeksikan menjadi perspektif 3D miring ke outCanvas (240x240)
+    outCtx.fillStyle = "#e2e8f0";
+    outCtx.fillRect(0, 0, 240, 240);
+
+    const startY = 48; // Mulai di bawah banner hijau
+    const endY = 212;
+    const totalH = endY - startY;
+
+    for (let y = 0; y < totalH; y++) {
+      const progress = y / totalH; // 0 di cakrawala (atas), 1 di depan sepeda (bawah)
+      // Skala melebar dari 0.58 di atas menjadi 1.15 di bawah (efek pitch ~55 derajat)
+      const scale = 0.58 + (progress * 0.57);
+      const srcW = 240 / scale;
+      const srcX = 180 - (srcW / 2);
+      // Sampling non-linear agar jalan di depan terlihat lebih panjang
+      const srcY = 60 + Math.pow(progress, 0.85) * 230;
+
+      outCtx.drawImage(
+        flatCanvas,
+        srcX, srcY, srcW, 2,
+        0, startY + y, 240, 1.5
+      );
+    }
   }
 
   function drawCanvasOverlay(lon, lat, speedKmh, headingDeg) {
