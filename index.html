@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>CycloNav Multi-Panel (Dashboard + 3D Maps)</title>
+  <title>CycloNav Pro — Background Lock Ready</title>
   <link href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css" rel="stylesheet" />
   <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
   <style>
@@ -34,7 +34,7 @@
   </style>
 </head>
 <body>
-  <h2>CycloNav Pro — Multi-Panel</h2>
+  <h2>CycloNav Pro — Background Mode</h2>
 
   <div class="card">
     <div style="font-size:0.85rem; color:#94a3b8;">Pilih Tampilan Layar ST7789:</div>
@@ -54,8 +54,8 @@
     <input type="file" id="gpxFile" accept=".gpx,application/gpx+xml,text/xml" />
     <button id="btnConnect" class="ble">2. Hubungkan Layar (CycloMap_BLE)</button>
     <button id="btnHr" class="hr">+ Hubungkan Sensor Heart Rate (Opsional)</button>
-    <button id="btnGps" class="go" disabled>3. Mulai Gowes (Bisa Kunci Layar)</button>
-    <button id="btnSim" class="sim" disabled>Simulasi Rute (Tes di Meja)</button>
+    <button id="btnGps" class="go" disabled>3. Mulai Gowes (Aktifkan Background)</button>
+    <button id="btnSim" class="sim" disabled>Simulasi Rute (Tes Minimize)</button>
     <div id="log">Status: Siap.</div>
   </div>
 
@@ -82,22 +82,85 @@
   let remMeters = 0;
   let lastGpsPos = null;
   let lastHeading = 0;
+  let curLat = -6.1754, curLon = 106.8272;
 
   let watchId = null;
-  let simTimer = null;
+  let isSimulating = false;
   let simIdx = 0;
   let isSending = false;
-  let audioCtx = null;
+  let bgAudioEl = null;
 
   const outCanvas = document.getElementById("outCanvas");
   const outCtx = outCanvas.getContext("2d");
   const log = (m) => document.getElementById("log").textContent = "Status: " + m;
   const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
+  // 1. Web Worker Timer (Tidak dibekukan Chrome saat tab diminimize / layar mati)
+  const workerBlob = new Blob([`
+    let simTick = null;
+    let bleTick = null;
+    self.onmessage = function(e) {
+      if (e.data === 'START_BLE') {
+        if (bleTick) clearInterval(bleTick);
+        bleTick = setInterval(() => self.postMessage('TICK_BLE'), 1700);
+      } else if (e.data === 'START_SIM') {
+        if (simTick) clearInterval(simTick);
+        simTick = setInterval(() => self.postMessage('TICK_SIM'), 1200);
+      } else if (e.data === 'STOP_SIM') {
+        if (simTick) { clearInterval(simTick); simTick = null; }
+      }
+    };
+  `], { type: "application/javascript" });
+  const bgWorker = new Worker(URL.createObjectURL(workerBlob));
+
+  bgWorker.onmessage = async (e) => {
+    if (e.data === "TICK_SIM" && isSimulating && routePts.length > 1) {
+      if (simIdx >= routePts.length - 1) simIdx = 0;
+      const p1 = routePts[simIdx], p2 = routePts[simIdx + 1];
+      tripMeters += haversine(p1.lat, p1.lon, p2.lat, p2.lon);
+      if (currentHr === "--") currentHr = 138;
+      updateAllData(p1.lat, p1.lon, 26, calcBearing(p1, p2));
+      simIdx++;
+    } else if (e.data === "TICK_BLE") {
+      if (!bleChar || isSending) return;
+      if (activePanel === 1) {
+        await sendDashboardStats();
+      } else if (activePanel === 2) {
+        // Render ulang kanvas sebelum dikirim agar tetap update meski layar mati
+        drawCanvasOverlay(curLon, curLat, currentSpeed);
+        await sendCanvasJpgToBle();
+      }
+    }
+  };
+
+  // 2. Keep-Alive Background menggunakan HTML5 Audio Loop + MediaSession Android
+  function startBackgroundKeepAlive() {
+    try {
+      if (!bgAudioEl) {
+        // Generate WAV sunyi 1 detik dalam bentuk Base64 Data URI
+        const silentWav = "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
+        bgAudioEl = new Audio(silentWav);
+        bgAudioEl.loop = true;
+        bgAudioEl.volume = 0.01;
+      }
+      bgAudioEl.play().catch(() => {});
+
+      if ("mediaSession" in navigator) {
+        navigator.mediaSession.metadata = new MediaMetadata({
+          title: "CycloNav GPS Aktif",
+          artist: "Navigasi Sepeda BLE Berjalan",
+          album: "CycloNav Pro"
+        });
+        navigator.mediaSession.playbackState = "playing";
+      }
+      if ("wakeLock" in navigator) navigator.wakeLock.request("screen").catch(() => {});
+    } catch (e) {}
+  }
+
   const map = new maplibregl.Map({
     container: "map",
     style: "https://tiles.openfreemap.org/styles/liberty",
-    center: [106.8272, -6.1754],
+    center: [curLon, curLat],
     zoom: 17.5,
     pitch: 58,
     bearing: 0,
@@ -121,7 +184,7 @@
       layout: { "line-join": "round", "line-cap": "round" },
       paint: { "line-color": "#4285f4", "line-width": 7 }
     });
-    drawCanvasOverlay(106.8272, -6.1754, 0);
+    drawCanvasOverlay(curLon, curLat, 0);
   });
 
   async function switchPanel(panelNum) {
@@ -135,40 +198,15 @@
         if (panelNum === 1) {
           await sendDashboardStats();
         } else {
+          drawCanvasOverlay(curLon, curLat, currentSpeed);
           await sendCanvasJpgToBle();
         }
-      } catch (e) {
-        log("Error ganti panel: " + e.message);
-      }
+      } catch (e) {}
     }
   }
 
   document.getElementById("tabPanel1").addEventListener("click", () => switchPanel(1));
   document.getElementById("tabPanel2").addEventListener("click", () => switchPanel(2));
-
-  // Loop Pengirim Otomatis ke BLE setiap 1.8 detik
-  setInterval(async () => {
-    if (!bleChar || isSending) return;
-    if (activePanel === 1) {
-      await sendDashboardStats();
-    } else if (activePanel === 2) {
-      await sendCanvasJpgToBle();
-    }
-  }, 1800);
-
-  function keepAliveBackground() {
-    try {
-      if (!audioCtx) {
-        audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-        const osc = audioCtx.createOscillator();
-        const gain = audioCtx.createGain();
-        gain.gain.value = 0.0001;
-        osc.connect(gain); gain.connect(audioCtx.destination);
-        osc.start();
-      }
-      if ("wakeLock" in navigator) navigator.wakeLock.request("screen").catch(() => {});
-    } catch (e) {}
-  }
 
   document.getElementById("btnHr").addEventListener("click", async () => {
     try {
@@ -191,6 +229,7 @@
 
   document.getElementById("btnConnect").addEventListener("click", async () => {
     try {
+      startBackgroundKeepAlive();
       log("Mencari CycloMap_BLE...");
       const dev = await navigator.bluetooth.requestDevice({
         filters: [{ name: "CycloMap_BLE" }],
@@ -200,7 +239,8 @@
       const svc = await srv.getPrimaryService(SERVICE_UUID);
       bleChar = await svc.getCharacteristic(CHAR_RX_UUID);
       document.getElementById("btnGps").disabled = false;
-      log("Terhubung! Mengirim tampilan awal...");
+      bgWorker.postMessage("START_BLE");
+      log("Terhubung! Background mode aktif.");
       await switchPanel(activePanel);
     } catch (e) {
       log("Gagal BLE: " + e.message);
@@ -260,12 +300,12 @@
     if (watchId !== null) {
       navigator.geolocation.clearWatch(watchId);
       watchId = null;
-      document.getElementById("btnGps").textContent = "3. Mulai Gowes (Bisa Kunci Layar)";
+      document.getElementById("btnGps").textContent = "3. Mulai Gowes (Aktifkan Background)";
       document.getElementById("btnGps").classList.remove("stop");
       return;
     }
-    if (simTimer) stopSim();
-    keepAliveBackground();
+    if (isSimulating) stopSim();
+    startBackgroundKeepAlive();
     tripMeters = 0;
     lastGpsPos = null;
     document.getElementById("btnGps").textContent = "Hentikan Gowes";
@@ -289,31 +329,27 @@
   });
 
   document.getElementById("btnSim").addEventListener("click", () => {
-    if (simTimer) { stopSim(); return; }
+    if (isSimulating) { stopSim(); return; }
     if (watchId !== null) { navigator.geolocation.clearWatch(watchId); watchId = null; }
+    startBackgroundKeepAlive();
     simIdx = 0;
     tripMeters = 0;
+    isSimulating = true;
     document.getElementById("btnSim").textContent = "Hentikan Simulasi";
     document.getElementById("btnSim").classList.add("stop");
-
-    simTimer = setInterval(() => {
-      if (simIdx >= routePts.length - 1) simIdx = 0;
-      const p1 = routePts[simIdx], p2 = routePts[simIdx + 1];
-      tripMeters += haversine(p1.lat, p1.lon, p2.lat, p2.lon);
-      if (currentHr === "--") currentHr = 138;
-      updateAllData(p1.lat, p1.lon, 26, calcBearing(p1, p2));
-      simIdx++;
-    }, 1200);
+    bgWorker.postMessage("START_SIM");
   });
 
   function stopSim() {
-    clearInterval(simTimer);
-    simTimer = null;
-    document.getElementById("btnSim").textContent = "Simulasi Rute (Tes di Meja)";
+    isSimulating = false;
+    bgWorker.postMessage("STOP_SIM");
+    document.getElementById("btnSim").textContent = "Simulasi Rute (Tes Minimize)";
     document.getElementById("btnSim").classList.remove("stop");
   }
 
   function updateAllData(lat, lon, speedKmh, bearing) {
+    curLat = lat;
+    curLon = lon;
     currentSpeed = speedKmh;
 
     let nearestIdx = 0, minD = Infinity;
@@ -338,11 +374,15 @@
       padding: { top: 60, bottom: 20, left: 0, right: 0 }
     });
 
-    // Render langsung setelah frame WebGL berikutnya siap
-    requestAnimationFrame(() => drawCanvasOverlay(lon, lat, speedKmh));
+    // Panggil langsung tanpa menunggu requestAnimationFrame (agar jalan saat minimize)
+    drawCanvasOverlay(lon, lat, speedKmh);
   }
 
   function drawCanvasOverlay(lon, lat, speedKmh) {
+    // Paksa sinkronisasi render WebGL jika tersedia
+    if (map._render) {
+      try { map._render(); } catch (e) {}
+    }
     outCtx.drawImage(map.getCanvas(), 0, 0, 240, 240);
 
     // Panah biru Google Maps
