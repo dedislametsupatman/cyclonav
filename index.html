@@ -434,18 +434,35 @@
     c.restore();
   }
 
+ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+
   async function sendCanvasJpgToBle() {
+    if (!bleChar || isSending) return;
     isSending = true;
     try {
-      const blob = await new Promise(res => outCanvas.toBlob(res, "image/jpeg", 0.42));
+      // Kualitas 0.32 menghasilkan ukuran JPEG ~5-7 KB (sangat cepat dikirim via BLE)
+      const blob = await new Promise(res => outCanvas.toBlob(res, "image/jpeg", 0.32));
       const buf = new Uint8Array(await blob.arrayBuffer());
       const enc = new TextEncoder();
+
       await bleChar.writeValueWithoutResponse(enc.encode("JPG_START"));
-      for (let i = 0; i < buf.length; i += 480) {
-        await bleChar.writeValueWithoutResponse(buf.slice(i, i + 480));
+      await sleep(10);
+
+      // Ukuran chunk 180 byte aman untuk semua batas MTU BLE Android
+      const chunkSize = 180;
+      for (let i = 0; i < buf.length; i += chunkSize) {
+        await bleChar.writeValueWithoutResponse(buf.slice(i, i + chunkSize));
+        await sleep(8);
       }
+
+      await sleep(10);
       await bleChar.writeValueWithoutResponse(enc.encode("JPG_END"));
-    } catch (e) {} finally { isSending = false; }
+      log(`Peta terkirim (${buf.length} byte)`);
+    } catch (e) {
+      log("Gagal kirim frame: " + e.message);
+    } finally {
+      isSending = false;
+    }
   }
 
   function haversine(lat1, lon1, lat2, lon2) {
