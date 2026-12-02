@@ -22,27 +22,22 @@
     button.sim { background: #d97706; color: #fff; }
     button.stop { background: #dc2626; color: #fff; }
     input[type="file"] { background: #334155; color: #f8fafc; }
-
-    /* Switcher Panel 1 & Panel 2 */
     .panel-tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 6px; }
     .tab-btn { background: #334155; color: #cbd5e1; margin-top: 0; border: 2px solid transparent; }
     .tab-btn.active { background: #0284c7; color: #fff; border-color: #38bdf8; }
-
-    /* Telemetry Cards */
     .metrics { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 8px; }
     .m-box { background: #0f172a; padding: 8px; border-radius: 8px; text-align: center; }
     .m-val { font-size: 1.25rem; font-weight: 700; color: #facc15; }
     .m-lbl { font-size: 0.7rem; color: #94a3b8; }
-
     #outCanvas { display: block; margin: 10px auto 0; border: 2px solid #10b981; border-radius: 8px; }
-    #log { font-size: 0.8rem; color: #94a3b8; margin-top: 8px; }
+    #log { font-size: 0.8rem; color: #38bdf8; margin-top: 8px; font-weight: 500; }
   </style>
 </head>
 <body>
   <h2>CycloNav Pro — Multi-Panel</h2>
 
   <div class="card">
-    <div style="font-size:0.85rem; color:#94a3b8;">Pilih Tampilan Layar ST7789 (atau tekan tombol BOOT):</div>
+    <div style="font-size:0.85rem; color:#94a3b8;">Pilih Tampilan Layar ST7789:</div>
     <div class="panel-tabs">
       <button id="tabPanel1" class="tab-btn active">Panel 1: Dashboard</button>
       <button id="tabPanel2" class="tab-btn">Panel 2: 3D Maps</button>
@@ -67,7 +62,7 @@
   <div class="card" style="text-align:center;">
     <div style="font-size:0.75rem; color:#94a3b8;">Pratinjau Panel 2 (3D Maps Navigation):</div>
     <canvas id="outCanvas" width="240" height="240"></canvas>
-    <div style="width:240px; height:1px; overflow:hidden; opacity:0.01; pointer-events:none;">
+    <div style="width:240px; height:240px; position:fixed; left:-9999px; top:0; pointer-events:none;">
       <div id="map" style="width:240px; height:240px;"></div>
     </div>
   </div>
@@ -81,7 +76,6 @@
   let routePts = [];
   let turnSteps = [];
 
-  // Telemetry state
   let currentSpeed = 0;
   let currentHr = "--";
   let tripMeters = 0;
@@ -93,14 +87,13 @@
   let simTimer = null;
   let simIdx = 0;
   let isSending = false;
-  let lastSentAt = 0;
   let audioCtx = null;
 
   const outCanvas = document.getElementById("outCanvas");
   const outCtx = outCanvas.getContext("2d");
   const log = (m) => document.getElementById("log").textContent = "Status: " + m;
+  const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
-  // MapLibre 3D
   const map = new maplibregl.Map({
     container: "map",
     style: "https://tiles.openfreemap.org/styles/liberty",
@@ -128,9 +121,9 @@
       layout: { "line-join": "round", "line-cap": "round" },
       paint: { "line-color": "#4285f4", "line-width": 7 }
     });
+    drawCanvasOverlay(106.8272, -6.1754, 0);
   });
 
-  // Switch Panel 1 / Panel 2
   async function switchPanel(panelNum) {
     activePanel = panelNum;
     document.getElementById("tabPanel1").classList.toggle("active", panelNum === 1);
@@ -138,13 +131,30 @@
     if (bleChar) {
       try {
         await bleChar.writeValueWithoutResponse(new TextEncoder().encode(`PANEL|${panelNum}`));
-        if (panelNum === 1) await sendDashboardStats();
-      } catch (e) {}
+        await sleep(30);
+        if (panelNum === 1) {
+          await sendDashboardStats();
+        } else {
+          await sendCanvasJpgToBle();
+        }
+      } catch (e) {
+        log("Error ganti panel: " + e.message);
+      }
     }
   }
 
   document.getElementById("tabPanel1").addEventListener("click", () => switchPanel(1));
   document.getElementById("tabPanel2").addEventListener("click", () => switchPanel(2));
+
+  // Loop Pengirim Otomatis ke BLE setiap 1.8 detik
+  setInterval(async () => {
+    if (!bleChar || isSending) return;
+    if (activePanel === 1) {
+      await sendDashboardStats();
+    } else if (activePanel === 2) {
+      await sendCanvasJpgToBle();
+    }
+  }, 1800);
 
   function keepAliveBackground() {
     try {
@@ -160,12 +170,9 @@
     } catch (e) {}
   }
 
-  // Hubungkan Sensor Heart Rate BLE Standar (0x180D)
   document.getElementById("btnHr").addEventListener("click", async () => {
     try {
-      const hrDev = await navigator.bluetooth.requestDevice({
-        filters: [{ services: ["heart_rate"] }]
-      });
+      const hrDev = await navigator.bluetooth.requestDevice({ filters: [{ services: ["heart_rate"] }] });
       const srv = await hrDev.gatt.connect();
       const svc = await srv.getPrimaryService("heart_rate");
       const char = await svc.getCharacteristic("heart_rate_measurement");
@@ -178,11 +185,10 @@
       });
       log("Sensor Heart Rate terhubung!");
     } catch (e) {
-      log("HR Sensor tidak terhubung: " + e.message);
+      log("HR Sensor gagal: " + e.message);
     }
   });
 
-  // Hubungkan Layar ESP32-C3
   document.getElementById("btnConnect").addEventListener("click", async () => {
     try {
       log("Mencari CycloMap_BLE...");
@@ -194,14 +200,13 @@
       const svc = await srv.getPrimaryService(SERVICE_UUID);
       bleChar = await svc.getCharacteristic(CHAR_RX_UUID);
       document.getElementById("btnGps").disabled = false;
-      log("Terhubung ke CycloMap_BLE!");
+      log("Terhubung! Mengirim tampilan awal...");
       await switchPanel(activePanel);
     } catch (e) {
       log("Gagal BLE: " + e.message);
     }
   });
 
-  // Muat GPX
   document.getElementById("gpxFile").addEventListener("change", async (e) => {
     const file = e.target.files[0];
     if (!file) return;
@@ -220,8 +225,8 @@
       }
       await fetchTurnInstructions(routePts);
       document.getElementById("btnSim").disabled = false;
-      log(`GPX siap (${routePts.length} titik).`);
-      updateAllData(routePts[0].lat, routePts[0].lon, 0, calcBearing(routePts[0], routePts[1]), false);
+      log(`GPX dimuat (${routePts.length} titik).`);
+      updateAllData(routePts[0].lat, routePts[0].lon, 0, calcBearing(routePts[0], routePts[1]));
     }
   });
 
@@ -251,7 +256,6 @@
     } catch (e) {}
   }
 
-  // Mulai GPS Real-Time
   document.getElementById("btnGps").addEventListener("click", () => {
     if (watchId !== null) {
       navigator.geolocation.clearWatch(watchId);
@@ -277,14 +281,13 @@
         }
         lastGpsPos = { lat: latitude, lon: longitude };
         if (heading !== null && !isNaN(heading) && kmh > 2) lastHeading = heading;
-        updateAllData(latitude, longitude, kmh, lastHeading, true);
+        updateAllData(latitude, longitude, kmh, lastHeading);
       },
       (err) => log("GPS Error: " + err.message),
       { enableHighAccuracy: true, maximumAge: 500, timeout: 10000 }
     );
   });
 
-  // Simulasi Meja
   document.getElementById("btnSim").addEventListener("click", () => {
     if (simTimer) { stopSim(); return; }
     if (watchId !== null) { navigator.geolocation.clearWatch(watchId); watchId = null; }
@@ -297,8 +300,8 @@
       if (simIdx >= routePts.length - 1) simIdx = 0;
       const p1 = routePts[simIdx], p2 = routePts[simIdx + 1];
       tripMeters += haversine(p1.lat, p1.lon, p2.lat, p2.lon);
-      if (currentHr === "--") currentHr = 138; // Simulasi BPM jika sensor HR tidak terpasang
-      updateAllData(p1.lat, p1.lon, 26, calcBearing(p1, p2), true);
+      if (currentHr === "--") currentHr = 138;
+      updateAllData(p1.lat, p1.lon, 26, calcBearing(p1, p2));
       simIdx++;
     }, 1200);
   });
@@ -310,18 +313,7 @@
     document.getElementById("btnSim").classList.remove("stop");
   }
 
-  async function sendDashboardStats() {
-    if (!bleChar || isSending) return;
-    isSending = true;
-    try {
-      const tripKm = (tripMeters / 1000).toFixed(1);
-      const remKm = (remMeters / 1000).toFixed(1);
-      const payload = `STAT|${currentSpeed}|${currentHr}|${tripKm}|${remKm}`;
-      await bleChar.writeValueWithoutResponse(new TextEncoder().encode(payload));
-    } catch (e) {} finally { isSending = false; }
-  }
-
-  function updateAllData(lat, lon, speedKmh, bearing, sendBle) {
+  function updateAllData(lat, lon, speedKmh, bearing) {
     currentSpeed = speedKmh;
 
     let nearestIdx = 0, minD = Infinity;
@@ -338,17 +330,6 @@
     document.getElementById("uiHr").textContent = currentHr;
     document.getElementById("uiTrip").textContent = (tripMeters / 1000).toFixed(1);
 
-    // Jika Panel 1 sedang aktif, cukup kirim data angka ringan (sangat hemat baterai!)
-    if (activePanel === 1) {
-      const now = Date.now();
-      if (sendBle && bleChar && (now - lastSentAt >= 900)) {
-        lastSentAt = now;
-        sendDashboardStats();
-      }
-      return;
-    }
-
-    // Jika Panel 2 aktif, render Peta 3D + kirim JPEG ke ST7789
     map.jumpTo({
       center: [lon, lat],
       bearing: bearing,
@@ -357,64 +338,61 @@
       padding: { top: 60, bottom: 20, left: 0, right: 0 }
     });
 
-    map.once("render", () => {
-      outCtx.drawImage(map.getCanvas(), 0, 0, 240, 240);
+    // Render langsung setelah frame WebGL berikutnya siap
+    requestAnimationFrame(() => drawCanvasOverlay(lon, lat, speedKmh));
+  }
 
-      // Panah biru Google Maps
-      outCtx.save();
-      outCtx.translate(120, 148);
-      outCtx.fillStyle = "#ffffff";
-      outCtx.beginPath(); outCtx.arc(0, 0, 13, 0, Math.PI * 2); outCtx.fill();
-      outCtx.fillStyle = "#4285f4";
-      outCtx.beginPath();
-      outCtx.moveTo(0, -9); outCtx.lineTo(7, 7); outCtx.lineTo(0, 3.5); outCtx.lineTo(-7, 7);
-      outCtx.closePath(); outCtx.fill();
-      outCtx.restore();
+  function drawCanvasOverlay(lon, lat, speedKmh) {
+    outCtx.drawImage(map.getCanvas(), 0, 0, 240, 240);
 
-      let nextTurn = null, dTurn = Infinity;
-      for (const st of turnSteps) {
-        const d = haversine(lat, lon, st.lat, st.lon);
-        if (d > 12 && d < dTurn) { dTurn = d; nextTurn = st; }
-      }
+    // Panah biru Google Maps
+    outCtx.save();
+    outCtx.translate(120, 148);
+    outCtx.fillStyle = "#ffffff";
+    outCtx.beginPath(); outCtx.arc(0, 0, 13, 0, Math.PI * 2); outCtx.fill();
+    outCtx.fillStyle = "#4285f4";
+    outCtx.beginPath();
+    outCtx.moveTo(0, -9); outCtx.lineTo(7, 7); outCtx.lineTo(0, 3.5); outCtx.lineTo(-7, 7);
+    outCtx.closePath(); outCtx.fill();
+    outCtx.restore();
 
-      const distLabel = nextTurn
-        ? (dTurn >= 1000 ? (dTurn / 1000).toFixed(1) + " km" : Math.round(dTurn) + " m")
-        : (remMeters >= 1000 ? (remMeters / 1000).toFixed(1) + " km" : Math.round(remMeters) + " m");
-      const streetLabel = nextTurn ? nextTurn.street : "Menuju Titik Finis";
-      const mod = nextTurn ? nextTurn.modifier : "straight";
+    let nextTurn = null, dTurn = Infinity;
+    for (const st of turnSteps) {
+      const d = haversine(lat, lon, st.lat, st.lon);
+      if (d > 12 && d < dTurn) { dTurn = d; nextTurn = st; }
+    }
 
-      // Banner Hijau Atas
-      outCtx.fillStyle = "#0b5738";
-      outCtx.fillRect(0, 0, 240, 54);
-      drawGmapsArrow(outCtx, 26, 27, mod);
-      outCtx.fillStyle = "#ffffff";
-      outCtx.font = "bold 20px sans-serif";
-      outCtx.fillText(distLabel, 54, 24);
-      outCtx.fillStyle = "#d1fae5";
-      outCtx.font = "12px sans-serif";
-      outCtx.fillText(streetLabel.substring(0, 26), 54, 43);
+    const distLabel = nextTurn
+      ? (dTurn >= 1000 ? (dTurn / 1000).toFixed(1) + " km" : Math.round(dTurn) + " m")
+      : (remMeters >= 1000 ? (remMeters / 1000).toFixed(1) + " km" : Math.round(remMeters) + " m");
+    const streetLabel = nextTurn ? nextTurn.street : "Ikuti jalur utama";
+    const mod = nextTurn ? nextTurn.modifier : "straight";
 
-      // Bar Putih Bawah
-      outCtx.fillStyle = "#ffffff";
-      outCtx.fillRect(0, 208, 240, 32);
-      const remKm = (remMeters / 1000).toFixed(1);
-      const estMin = Math.max(1, Math.round((remMeters / 1000) / Math.max(15, speedKmh) * 60));
-      const etaDate = new Date(Date.now() + estMin * 60000);
-      const etaStr = `${String(etaDate.getHours()).padStart(2, "0")}.${String(etaDate.getMinutes()).padStart(2, "0")}`;
+    // Banner Hijau Atas
+    outCtx.fillStyle = "#0b5738";
+    outCtx.fillRect(0, 0, 240, 54);
+    drawGmapsArrow(outCtx, 26, 27, mod);
+    outCtx.fillStyle = "#ffffff";
+    outCtx.font = "bold 20px sans-serif";
+    outCtx.fillText(distLabel, 54, 24);
+    outCtx.fillStyle = "#d1fae5";
+    outCtx.font = "12px sans-serif";
+    outCtx.fillText(streetLabel.substring(0, 26), 54, 43);
 
-      outCtx.fillStyle = "#0f9d58";
-      outCtx.font = "bold 13px sans-serif";
-      outCtx.fillText(`${estMin} mnt`, 10, 229);
-      outCtx.fillStyle = "#374151";
-      outCtx.font = "13px sans-serif";
-      outCtx.fillText(`• ${remKm} km • ${etaStr}`, 64, 229);
+    // Bar Putih Bawah
+    outCtx.fillStyle = "#ffffff";
+    outCtx.fillRect(0, 208, 240, 32);
+    const remKm = (remMeters / 1000).toFixed(1);
+    const estMin = Math.max(1, Math.round((remMeters / 1000) / Math.max(15, speedKmh) * 60));
+    const etaDate = new Date(Date.now() + estMin * 60000);
+    const etaStr = `${String(etaDate.getHours()).padStart(2, "0")}.${String(etaDate.getMinutes()).padStart(2, "0")}`;
 
-      const now = Date.now();
-      if (sendBle && bleChar && !isSending && (now - lastSentAt >= 1300)) {
-        lastSentAt = now;
-        sendCanvasJpgToBle();
-      }
-    });
+    outCtx.fillStyle = "#0f9d58";
+    outCtx.font = "bold 13px sans-serif";
+    outCtx.fillText(`${estMin} mnt`, 10, 229);
+    outCtx.fillStyle = "#374151";
+    outCtx.font = "13px sans-serif";
+    outCtx.fillText(`• ${remKm} km • ${etaStr}`, 64, 229);
   }
 
   function drawGmapsArrow(c, cx, cy, mod) {
@@ -434,21 +412,28 @@
     c.restore();
   }
 
- const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+  async function sendDashboardStats() {
+    if (!bleChar || isSending) return;
+    isSending = true;
+    try {
+      const tripKm = (tripMeters / 1000).toFixed(1);
+      const remKm = (remMeters / 1000).toFixed(1);
+      const payload = `STAT|${currentSpeed}|${currentHr}|${tripKm}|${remKm}`;
+      await bleChar.writeValueWithoutResponse(new TextEncoder().encode(payload));
+    } catch (e) {} finally { isSending = false; }
+  }
 
   async function sendCanvasJpgToBle() {
     if (!bleChar || isSending) return;
     isSending = true;
     try {
-      // Kualitas 0.32 menghasilkan ukuran JPEG ~5-7 KB (sangat cepat dikirim via BLE)
-      const blob = await new Promise(res => outCanvas.toBlob(res, "image/jpeg", 0.32));
+      const blob = await new Promise(res => outCanvas.toBlob(res, "image/jpeg", 0.35));
       const buf = new Uint8Array(await blob.arrayBuffer());
       const enc = new TextEncoder();
 
       await bleChar.writeValueWithoutResponse(enc.encode("JPG_START"));
       await sleep(10);
 
-      // Ukuran chunk 180 byte aman untuk semua batas MTU BLE Android
       const chunkSize = 180;
       for (let i = 0; i < buf.length; i += chunkSize) {
         await bleChar.writeValueWithoutResponse(buf.slice(i, i + chunkSize));
@@ -459,7 +444,7 @@
       await bleChar.writeValueWithoutResponse(enc.encode("JPG_END"));
       log(`Peta terkirim (${buf.length} byte)`);
     } catch (e) {
-      log("Gagal kirim frame: " + e.message);
+      log("Gagal kirim peta: " + e.message);
     } finally {
       isSending = false;
     }
