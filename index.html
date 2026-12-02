@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>CycloNav Pro — Background Lock Ready</title>
+  <title>CycloNav Pro — True Background & Lock Ready</title>
   <link href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css" rel="stylesheet" />
   <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
   <style>
@@ -34,7 +34,7 @@
   </style>
 </head>
 <body>
-  <h2>CycloNav Pro — Background Mode</h2>
+  <h2>CycloNav Pro — True Background</h2>
 
   <div class="card">
     <div style="font-size:0.85rem; color:#94a3b8;">Pilih Tampilan Layar ST7789:</div>
@@ -60,7 +60,7 @@
   </div>
 
   <div class="card" style="text-align:center;">
-    <div style="font-size:0.75rem; color:#94a3b8;">Pratinjau Panel 2 (3D Maps Navigation):</div>
+    <div style="font-size:0.75rem; color:#94a3b8;">Pratinjau Panel 2 (Otomatis 3D saat Layar Aktif, 2D saat Minimize):</div>
     <canvas id="outCanvas" width="240" height="240"></canvas>
     <div style="width:240px; height:240px; position:fixed; left:-9999px; top:0; pointer-events:none;">
       <div id="map" style="width:240px; height:240px;"></div>
@@ -75,6 +75,7 @@
   let activePanel = 1;
   let routePts = [];
   let turnSteps = [];
+  let tileCache = new Map();
 
   let currentSpeed = 0;
   let currentHr = "--";
@@ -95,14 +96,14 @@
   const log = (m) => document.getElementById("log").textContent = "Status: " + m;
   const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
-  // 1. Web Worker Timer (Tidak dibekukan Chrome saat tab diminimize / layar mati)
+  // Web Worker Timer (Kebal throttling Chrome saat minimize/kunci layar)
   const workerBlob = new Blob([`
     let simTick = null;
     let bleTick = null;
     self.onmessage = function(e) {
       if (e.data === 'START_BLE') {
         if (bleTick) clearInterval(bleTick);
-        bleTick = setInterval(() => self.postMessage('TICK_BLE'), 1700);
+        bleTick = setInterval(() => self.postMessage('TICK_BLE'), 1800);
       } else if (e.data === 'START_SIM') {
         if (simTick) clearInterval(simTick);
         simTick = setInterval(() => self.postMessage('TICK_SIM'), 1200);
@@ -119,40 +120,65 @@
       const p1 = routePts[simIdx], p2 = routePts[simIdx + 1];
       tripMeters += haversine(p1.lat, p1.lon, p2.lat, p2.lon);
       if (currentHr === "--") currentHr = 138;
-      updateAllData(p1.lat, p1.lon, 26, calcBearing(p1, p2));
+      lastHeading = calcBearing(p1, p2);
+      updateAllData(p1.lat, p1.lon, 26, lastHeading);
       simIdx++;
     } else if (e.data === "TICK_BLE") {
       if (!bleChar || isSending) return;
       if (activePanel === 1) {
         await sendDashboardStats();
       } else if (activePanel === 2) {
-        // Render ulang kanvas sebelum dikirim agar tetap update meski layar mati
-        drawCanvasOverlay(curLon, curLat, currentSpeed);
+        drawCanvasOverlay(curLon, curLat, currentSpeed, lastHeading);
         await sendCanvasJpgToBle();
       }
     }
   };
 
-  // 2. Keep-Alive Background menggunakan HTML5 Audio Loop + MediaSession Android
+  // Generate WAV 5 Detik di Memori agar Chrome Android Wajib Memunculkan Media Notification
+  function create5SecSilentWavUrl() {
+    const sampleRate = 8000;
+    const numSamples = sampleRate * 5;
+    const buffer = new ArrayBuffer(44 + numSamples);
+    const view = new DataView(buffer);
+    const writeStr = (off, str) => { for (let i = 0; i < str.length; i++) view.setUint8(off + i, str.charCodeAt(i)); };
+
+    writeStr(0, "RIFF");
+    view.setUint32(4, 36 + numSamples, true);
+    writeStr(8, "WAVE");
+    writeStr(12, "fmt ");
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true);
+    view.setUint16(22, 1, true);
+    view.setUint32(24, sampleRate, true);
+    view.setUint32(28, sampleRate, true);
+    view.setUint16(32, 1, true);
+    view.setUint16(34, 8, true);
+    writeStr(36, "data");
+    view.setUint32(40, numSamples, true);
+    // Isi PCM 8-bit dengan nilai mendekati tengah (128 +- 1) agar tidak dianggap nol mutlak oleh Android
+    for (let i = 0; i < numSamples; i++) {
+      view.setUint8(44 + i, i % 2 === 0 ? 129 : 127);
+    }
+    return URL.createObjectURL(new Blob([buffer], { type: "audio/wav" }));
+  }
+
   function startBackgroundKeepAlive() {
     try {
       if (!bgAudioEl) {
-        // Generate WAV sunyi 1 detik dalam bentuk Base64 Data URI
-        const silentWav = "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
-        bgAudioEl = new Audio(silentWav);
+        bgAudioEl = new Audio(create5SecSilentWavUrl());
         bgAudioEl.loop = true;
-        bgAudioEl.volume = 0.01;
+        bgAudioEl.volume = 0.08; // Volume cukup agar tidak di-suppress OS, tapi nyaris tak terdengar
       }
-      bgAudioEl.play().catch(() => {});
-
-      if ("mediaSession" in navigator) {
-        navigator.mediaSession.metadata = new MediaMetadata({
-          title: "CycloNav GPS Aktif",
-          artist: "Navigasi Sepeda BLE Berjalan",
-          album: "CycloNav Pro"
-        });
-        navigator.mediaSession.playbackState = "playing";
-      }
+      bgAudioEl.play().then(() => {
+        if ("mediaSession" in navigator) {
+          navigator.mediaSession.metadata = new MediaMetadata({
+            title: "CycloNav GPS Aktif",
+            artist: "Navigasi Sepeda BLE Berjalan",
+            album: "CycloNav Pro"
+          });
+          navigator.mediaSession.playbackState = "playing";
+        }
+      }).catch(() => {});
       if ("wakeLock" in navigator) navigator.wakeLock.request("screen").catch(() => {});
     } catch (e) {}
   }
@@ -184,7 +210,7 @@
       layout: { "line-join": "round", "line-cap": "round" },
       paint: { "line-color": "#4285f4", "line-width": 7 }
     });
-    drawCanvasOverlay(curLon, curLat, 0);
+    drawCanvasOverlay(curLon, curLat, 0, 0);
   });
 
   async function switchPanel(panelNum) {
@@ -198,7 +224,7 @@
         if (panelNum === 1) {
           await sendDashboardStats();
         } else {
-          drawCanvasOverlay(curLon, curLat, currentSpeed);
+          drawCanvasOverlay(curLon, curLat, currentSpeed, lastHeading);
           await sendCanvasJpgToBle();
         }
       } catch (e) {}
@@ -266,7 +292,8 @@
       await fetchTurnInstructions(routePts);
       document.getElementById("btnSim").disabled = false;
       log(`GPX dimuat (${routePts.length} titik).`);
-      updateAllData(routePts[0].lat, routePts[0].lon, 0, calcBearing(routePts[0], routePts[1]));
+      lastHeading = calcBearing(routePts[0], routePts[1]);
+      updateAllData(routePts[0].lat, routePts[0].lon, 0, lastHeading);
     }
   });
 
@@ -366,24 +393,87 @@
     document.getElementById("uiHr").textContent = currentHr;
     document.getElementById("uiTrip").textContent = (tripMeters / 1000).toFixed(1);
 
-    map.jumpTo({
-      center: [lon, lat],
-      bearing: bearing,
-      pitch: 58,
-      zoom: 17.5,
-      padding: { top: 60, bottom: 20, left: 0, right: 0 }
-    });
+    if (!document.hidden) {
+      map.jumpTo({
+        center: [lon, lat],
+        bearing: bearing,
+        pitch: 58,
+        zoom: 17.5,
+        padding: { top: 60, bottom: 20, left: 0, right: 0 }
+      });
+    }
 
-    // Panggil langsung tanpa menunggu requestAnimationFrame (agar jalan saat minimize)
-    drawCanvasOverlay(lon, lat, speedKmh);
+    drawCanvasOverlay(lon, lat, speedKmh, bearing);
   }
 
-  function drawCanvasOverlay(lon, lat, speedKmh) {
-    // Paksa sinkronisasi render WebGL jika tersedia
-    if (map._render) {
-      try { map._render(); } catch (e) {}
+  // Fallback 2D Raster Tile Renderer saat Chrome diminimize / layar mati (document.hidden === true)
+  function latLonToWorldPx(lat, lon, zoom) {
+    const scale = 256 * Math.pow(2, zoom);
+    const x = (lon + 180) / 360 * scale;
+    const sinLat = Math.sin(lat * Math.PI / 180);
+    const y = (0.5 - Math.log((1 + sinLat) / (1 - sinLat)) / (4 * Math.PI)) * scale;
+    return { x, y };
+  }
+
+  function getTileImg(z, x, y) {
+    const key = `${z}/${x}/${y}`;
+    if (tileCache.has(key)) return tileCache.get(key);
+    const img = new Image();
+    img.crossOrigin = "anonymous";
+    img.src = `https://basemaps.cartocdn.com/rastertiles/voyager/${z}/${x}/${y}.png`;
+    tileCache.set(key, img);
+    return img;
+  }
+
+  function drawBackground2DMap(lon, lat, headingDeg) {
+    const zoom = 17;
+    const center = latLonToWorldPx(lat, lon, zoom);
+
+    outCtx.save();
+    outCtx.fillStyle = "#e5e7eb";
+    outCtx.fillRect(0, 0, 240, 240);
+    outCtx.translate(120, 148);
+    outCtx.rotate(-headingDeg * Math.PI / 180);
+
+    const cx = Math.floor(center.x / 256);
+    const cy = Math.floor(center.y / 256);
+    for (let dx = -1; dx <= 1; dx++) {
+      for (let dy = -1; dy <= 1; dy++) {
+        const tx = cx + dx, ty = cy + dy;
+        const img = getTileImg(zoom, tx, ty);
+        if (img.complete && img.naturalWidth > 0) {
+          outCtx.drawImage(img, tx * 256 - center.x, ty * 256 - center.y, 256, 256);
+        }
+      }
     }
-    outCtx.drawImage(map.getCanvas(), 0, 0, 240, 240);
+
+    if (routePts.length > 1) {
+      outCtx.lineCap = "round";
+      outCtx.lineJoin = "round";
+      outCtx.strokeStyle = "#174ea6";
+      outCtx.lineWidth = 9;
+      outCtx.beginPath();
+      for (let i = 0; i < routePts.length; i++) {
+        const wp = latLonToWorldPx(routePts[i].lat, routePts[i].lon, zoom);
+        const rx = wp.x - center.x, ry = wp.y - center.y;
+        if (i === 0) outCtx.moveTo(rx, ry); else outCtx.lineTo(rx, ry);
+      }
+      outCtx.stroke();
+      outCtx.strokeStyle = "#4285f4";
+      outCtx.lineWidth = 5;
+      outCtx.stroke();
+    }
+    outCtx.restore();
+  }
+
+  function drawCanvasOverlay(lon, lat, speedKmh, headingDeg) {
+    // Jika layar HP aktif: pakai WebGL 3D MapLibre. Jika diminimize/mati: otomatis pakai 2D Canvas CPU!
+    if (!document.hidden) {
+      if (map._render) { try { map._render(); } catch (e) {} }
+      outCtx.drawImage(map.getCanvas(), 0, 0, 240, 240);
+    } else {
+      drawBackground2DMap(lon, lat, headingDeg);
+    }
 
     // Panah biru Google Maps
     outCtx.save();
@@ -482,7 +572,7 @@
 
       await sleep(10);
       await bleChar.writeValueWithoutResponse(enc.encode("JPG_END"));
-      log(`Peta terkirim (${buf.length} byte)`);
+      log(`Peta terkirim (${buf.length} byte) ${document.hidden ? "[BG-2D]" : "[FG-3D]"}`);
     } catch (e) {
       log("Gagal kirim peta: " + e.message);
     } finally {
